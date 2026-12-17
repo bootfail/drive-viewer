@@ -288,6 +288,7 @@ kbd { display: inline-block; min-width: 20px; padding: 1px 6px; border-radius: 4
   <span class="sep desk"></span>
   <div id="filterWrap"><input type="text" id="filterInput" class="ctl" placeholder="Filter op naam of map… ( / )" autocomplete="off" autocapitalize="off"><button id="filterClear" aria-label="Wis filter">×</button></div>
   <div class="chips desk" id="kindChips"><button data-kind="all" class="on">Alles</button><button data-kind="img">Foto's</button><button data-kind="vid">Video's</button></div>
+  <div class="chips desk" id="stageChips" title="Eindresultaat of de kale render van de pod"><button data-stage="final" class="on">Resultaat</button><button data-stage="raw">Rauw</button><button data-stage="all">Beide</button></div>
   <select id="sortSelect" class="ctl desk"><option value="date-new" selected>Nieuwste eerst</option><option value="date-old">Oudste eerst</option><option value="name-asc">Naam A–Z</option><option value="name-desc">Naam Z–A</option></select>
   <select id="personSelect" class="ctl desk" style="display:none" title="Filter op persoon" aria-label="Filter op persoon"></select>
   <input type="range" id="sizeSlider" class="desk" min="90" max="420" value="200" title="Thumbnail-grootte">
@@ -358,6 +359,8 @@ kbd { display: inline-block; min-width: 20px; padding: 1px 6px; border-radius: 4
   <div class="row"><button id="btnDriveSheet" class="btn">☁ Drive</button><button id="btnSyncSheet" class="btn">↻ Sync</button><label class="btn" for="folderPickerSheet">📁 Map<input type="file" id="folderPickerSheet" webkitdirectory multiple></label></div>
   <h3>Toon</h3>
   <div class="row chips" id="kindChipsSheet" style="display:flex"><button data-kind="all" class="on">Alles</button><button data-kind="img">Foto's</button><button data-kind="vid">Video's</button></div>
+  <h3>Stap</h3>
+  <div class="row chips" id="stageChipsSheet" style="display:flex"><button data-stage="final" class="on">Resultaat</button><button data-stage="raw">Rauw</button><button data-stage="all">Beide</button></div>
   <h3>Sortering</h3>
   <div class="row"><select id="sortSelectSheet" class="ctl"><option value="date-new">Nieuwste eerst</option><option value="date-old">Oudste eerst</option><option value="name-asc">Naam A–Z</option><option value="name-desc">Naam Z–A</option></select></div>
   <div id="personBlockSheet" style="display:none"><h3>Personen</h3>
@@ -482,6 +485,7 @@ const S = {
   sort: localStorage.getItem('dv_sort') || 'date-new',
   kind: 'all',
   query: '',
+  stage: localStorage.getItem('dv_stage') || 'final',   // final | raw | all -- zie de STAGE-region
   personId: '',          // '' = alle personen | '__unknown' | person-id (persons-manifest.json)
   persons: [],           // [{id,name,count}] uit het manifest (leeg => besturing verborgen)
   byStem: new Map(),     // uuid-stem -> [person-id, ...]
@@ -675,6 +679,35 @@ async function pumpThumbs() {
   while (thumbBusy < 4 && thumbQueue.length) { thumbBusy++; const job = thumbQueue.shift(); job().finally(() => { thumbBusy--; pumpThumbs(); }); }
 }
 
+/* ---------------- Stage: eindresultaat vs rauwe render ---------------- */
+/* --- STAGE (region start) --- */
+// Pure helpers; geen DOM, geen globals -- de node-test (tools/drive-viewer.stage.test.mjs)
+// evalueert alleen dit blok.
+//
+// WAAROM. Sinds 2026-12-17 staat ook `raw_inpaint/` in de Drive: de KALE render van de pod,
+// zonder de composite-stap. Op de defect-audit van die dag verkoos de operator die render op
+// 30 van de 38 beoordeelde results boven het geleverde bestand, dus ze horen bewaard te blijven
+// -- maar ze zijn NIET het eindresultaat, en ze verdubbelen de bibliotheek als ze zomaar
+// meedoen. Vandaar: het mapsegment is het label, en de viewer staat standaard op 'final'.
+//
+// Het label is de MAP, niet de bestandsnaam: de mirror schrijft platte UUID-namen (de viewer
+// scant maar twee niveaus diep), dus de naam zelf draagt geen betekenis.
+const RAW_STAGE_FOLDERS = new Set(['raw_inpaint', 'raw_mask', 'raw_cum']);
+/** 'raw' als het item in een rauwe-stage-map ligt, anders 'final'. */
+function stageOfItem(item) {
+  const name = String((item && item.name) || '');
+  const i = name.indexOf('/');
+  if (i < 0) return 'final';
+  return RAW_STAGE_FOLDERS.has(name.slice(0, i).toLowerCase()) ? 'raw' : 'final';
+}
+/** `stage`: 'final' | 'raw' | 'all'. Een onbekende waarde laat ALLES door -- een filter mag
+ *  nooit stil de hele bibliotheek verbergen. */
+function applyStageFilter(items, stage) {
+  if (stage !== 'final' && stage !== 'raw') return items;
+  return items.filter(m => stageOfItem(m) === stage);
+}
+/* --- STAGE (region end) --- */
+
 /* ---------------- Personen (persons-manifest.json) ---------------- */
 /* --- PERSONS (region start) --- */
 // Pure helpers; geen DOM, geen globals -- de node-test (tools/drive-viewer.persons.test.mjs) evalueert alleen dit blok.
@@ -783,7 +816,7 @@ function refilter(resetScroll = true) {
   const terms = q ? q.split(/\s+/) : [];
   const keepId = S.idx >= 0 ? S.filtered[S.idx]?.id : null;
   Persons.refreshOptions();
-  S.filtered = applyPersonFilter(S.sorted, S.personId, S.byStem).filter(m => {
+  S.filtered = applyStageFilter(applyPersonFilter(S.sorted, S.personId, S.byStem), S.stage).filter(m => {
     if (k === 'img' && m.video) return false; if (k === 'vid' && !m.video) return false;
     for (const t of terms) if (!m.lname.includes(t)) return false;
     return true;
@@ -809,11 +842,21 @@ for (const sel of [$('sortSelect'), $('sortSelectSheet')]) {
   sel.value = S.sort;
   sel.addEventListener('change', () => { S.sort = sel.value; localStorage.setItem('dv_sort', S.sort); $('sortSelect').value = S.sort; $('sortSelectSheet').value = S.sort; rebuild(true); });
 }
+// NB: de toggle is per ATTRIBUUT gescoped, niet `.chips button` breed. Met twee chipgroepen
+// zou een brede sweep de andere groep leegklikken -- de kind-klik zette dan elke stage-chip uit.
 for (const wrap of [$('kindChips'), $('kindChipsSheet')]) wrap.addEventListener('click', e => {
   const b = e.target.closest('button'); if (!b) return; S.kind = b.dataset.kind;
-  document.querySelectorAll('.chips button').forEach(x => x.classList.toggle('on', x.dataset.kind === S.kind));
+  document.querySelectorAll('.chips button[data-kind]').forEach(x => x.classList.toggle('on', x.dataset.kind === S.kind));
   refilter(true);
 });
+for (const wrap of [$('stageChips'), $('stageChipsSheet')]) wrap.addEventListener('click', e => {
+  const b = e.target.closest('button'); if (!b) return; S.stage = b.dataset.stage;
+  localStorage.setItem('dv_stage', S.stage);
+  document.querySelectorAll('.chips button[data-stage]').forEach(x => x.classList.toggle('on', x.dataset.stage === S.stage));
+  refilter(true);
+});
+// De opgeslagen keuze terugzetten in beide chipgroepen bij het laden.
+document.querySelectorAll('.chips button[data-stage]').forEach(x => x.classList.toggle('on', x.dataset.stage === S.stage));
 for (const sl of [$('sizeSlider'), $('sizeSliderSheet')]) {
   sl.value = S.thumb;
   sl.addEventListener('input', () => { S.thumb = +sl.value; localStorage.setItem('dv_thumb', S.thumb); relayout(); });
