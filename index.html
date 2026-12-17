@@ -172,12 +172,14 @@ kbd { display: inline-block; min-width: 20px; padding: 1px 6px; border-radius: 4
 #lb-stage { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; overflow: hidden; }
 #lb-stage img, #lb-stage video { max-width: 100vw; max-height: 100dvh; object-fit: contain; transform-origin: center center; will-change: transform; display: block; }
 #lb-stage img { -webkit-user-drag: none; cursor: zoom-in; position: relative; z-index: 1; }
-/* Voorvertoning: de s440-thumbnail staat al in de cache, dus die kost niets en vult het gat
-   terwijl het volle beeld binnenkomt. Buiten de flow, zodat hij exact onder het echte beeld ligt. */
+/* Laag->hoog. Elke sport ligt BUITEN de flow, exact onder het echte beeld, en blijft staan tot de
+   volgende gedecodeerd is -- daarom valt het podium nooit terug naar zwart. Alleen de grofste
+   sport (.lo, de gridmaat) krijgt wat onscherpte; de tussensport is scherp genoeg om zo te tonen. */
 #lb-stage img.ph {
   position: absolute; inset: 0; width: 100%; height: 100%; max-width: none; max-height: none;
-  object-fit: contain; transform: none; z-index: 0; filter: blur(1.5px);
+  object-fit: contain; transform: none; z-index: 0;
 }
+#lb-stage img.ph.lo { filter: blur(1.5px); }
 #lb-stage.zoomed img { cursor: grab; }
 #lb-stage.dragging img { cursor: grabbing; }
 #lb-stage video { outline: none; background: #000; }
@@ -391,12 +393,43 @@ const IS_STANDALONE = navigator.standalone === true || matchMedia('(display-mode
 const SCOPE = 'https://www.googleapis.com/auth/drive.readonly';
 const API = 'https://www.googleapis.com/drive/v3/';
 const FOLDER_MIME = 'application/vnd.google-apps.folder';
-const THUMB_S = 440;      // thumbnail-breedte bij Google (=sNNN)
-/* lh3-renderingen boven een zekere maat worden door Chrome's ORB geweigerd op dit origin
-   (ERR_BLOCKED_BY_ORB -- Google geeft dan geen plaatje terug maar een foutpagina). We zakken
-   deze ladder af tot er een maat laadt en onthouden die voor de sessie; haalt geen enkele sport
-   het, dan is de API-download het enige pad. GEMETEN 09-11: s2560 wordt geblokkeerd. */
-const FULL_LADDER = [2560, 1600, 1024];
+const THUMB_S = 440;      // alleen nog als vangnet-maat voor de gesigneerde link
+
+/* ===== Waarom alle plaatjes nu via /d/<id> gaan =====
+   Drive levert twee soorten plaatjes-url:
+
+   1. de GESIGNEERDE `thumbnailLink` uit de API (hier `m.tb`). Vers is hij snel (~200 ms),
+      maar hij VERLOOPT na een paar uur, en de sync ververst `tb` alleen voor GEWIJZIGDE
+      bestanden. Een bibliotheek die een tijd geleden gesynct is, draagt dus overwegend dode
+      links -- en hoe dieper (= ouder) je scrollt, hoe meer.
+      GEMETEN 17-12, 12 items verspreid over 108.375: 3 van de 12 laadden nog (25%).
+      Een dode link faalt in ~25 ms, waarna de tegel een authenticated API-call kostte om de
+      link te verversen (~360 ms, 4 tegelijk). Dat is wat "alles wordt steeds trager" was:
+      drie heenweggetjes per tegel in plaats van één.
+
+   2. de ID-GEBASEERDE `lh3.googleusercontent.com/d/<id>=s<N>`. Die VERLOOPT NIET, dus de
+      browsercache en het CDN mogen hem eeuwig houden, en hij is voor elk item af te leiden
+      zonder API-call. GEMETEN 17-12: 12 van de 12 (100%), inclusief de items waarvan de
+      gesigneerde link dood was. `drive.google.com/thumbnail?id=` deed 0 van de 12.
+
+   Daarom is (2) nu het hoofdpad voor grid EN lightbox, en is (1) nog slechts vangnet.
+   Het `-rw`-achtervoegsel vraagt een WebP-hercodering: zelfde maat, minder bytes. */
+const CDN = 'https://lh3.googleusercontent.com/d/';
+/* Eén ladder van maten voor ALLE plaatjes. Weinig verschillende maten is met opzet: de maat
+   die het grid ophaalt, staat daardoor al in de browsercache als de lightbox hem als
+   voorvertoning wil -- dat is de 0 ms die het zwarte beeld wegneemt. */
+const SIZES = [160, 220, 320, 440, 640, 1024, 1600, 2560];
+const snapSize = px => SIZES.find(s => s >= px) || SIZES[SIZES.length - 1];
+const dprCap = () => Math.min(devicePixelRatio || 1, 2);
+function cdnUrl(m, size) { return `${CDN}${m.id}=s${snapSize(size)}-rw`; }
+/** Maat die het GRID nu nodig heeft: tegelbreedte x pixeldichtheid. Vroeger stond dit vast op
+    s440 terwijl een tegel van 157 px bij dpr 1,5 maar 236 px nodig heeft -- ruim 3x te veel
+    pixels op elk van de 108k tegels. */
+function gridSize() { return snapSize(Math.round(S.thumb * dprCap())); }
+/** Maat voor het volle beeld: de langste schermzijde, op de ladder. */
+function fullSize() { return snapSize(Math.round(Math.max(innerWidth, innerHeight) * dprCap())); }
+/** Tussensport: twee stappen lager, zodat hij ruim eerder binnen is dan de volle maat. */
+function midSize() { return SIZES[Math.max(0, SIZES.indexOf(fullSize()) - 2)]; }
 
 const VIDEO_RE = /\.(mp4|webm|mov|m4v|avi|mkv)$/i;
 const MEDIA_RE = /\.(jpe?g|png|webp|gif|bmp|avif|mp4|webm|mov|m4v)$/i;
@@ -458,14 +491,9 @@ const S = {
   newSince: 0,           // items nieuwer dan dit krijgen een 'nieuw'-badge
 };
 // Item: { id, fn (bestandsnaam), name (pad), lname, date, video, tb (thumb-base), p (parent), size, local?, blob? }
-function thumbUrl(m) { return m.local ? m.blob : m.tb ? `${m.tb}=s${THUMB_S}` : `https://drive.google.com/thumbnail?id=${m.id}&sz=w${THUMB_S}`; }
-/** Url van het volle beeld op de huidige sport van de ladder, of null als lh3 hier niets levert. */
-function fullUrl(m) {
-  if (m.local) return m.blob;
-  if (fullStep < 0) return null;
-  const sz = FULL_LADDER[fullStep];
-  return m.tb ? `${m.tb}=s${sz}` : `https://drive.google.com/thumbnail?id=${m.id}&sz=w${sz}`;
-}
+function thumbUrl(m) { return m.local ? m.blob : cdnUrl(m, gridSize()); }
+/** Url van het volle beeld. Altijd de id-url: er is geen sessiebrede ladder meer om af te zakken. */
+function fullUrl(m) { return m.local ? m.blob : cdnUrl(m, fullSize()); }
 
 /* ---------------- Grid (virtueel) ---------------- */
 const grid = $('grid'), gridWrap = $('grid-wrap'), topbar = $('topbar'), welcome = $('welcome');
@@ -549,7 +577,11 @@ grid.addEventListener('click', e => { const t = e.target.closest('.thumb'); if (
    - max LOAD_MAX requests tegelijk; een tegel die uit beeld valt annuleert zijn request;
    - een uitbarsting van fouten = throttling: pauzeren en opnieuw, zonder de tegel af te schrijven;
    - ⚠ is tijdelijk: na BROKEN_RETRY_MS wordt het bij terugscrollen opnieuw geprobeerd. */
-const LOAD_MAX = 12;            // gelijktijdige thumbnail-requests
+/* Gelijktijdige thumbnail-requests. Stond op 12 toen een tegel diep in de bibliotheek nog drie
+   heenweggetjes kostte (dode gesigneerde link -> API-refresh -> opnieuw); met de id-url is het er
+   één, dus er is ruimte voor meer. Boven deze waarde begint lh3 te weigeren, en dan slaat de
+   backoff hieronder aan -- die faalmodus is duurder dan de winst. */
+const LOAD_MAX = 20;
 const SCROLL_IDLE_MS = 90;      // zo lang stil = "gestopt met scrollen"
 const BROKEN_RETRY_MS = 30000;
 const Loader = {
@@ -612,24 +644,31 @@ const Loader = {
     thumbFailed(m, el);
   },
 };
-// Thumbnail-fallback: gesigneerde lh3-links verlopen na een paar uur. Eerst nieuwe link via API, anders cookie-variant.
-const cookieThumb = m => `https://drive.google.com/thumbnail?id=${m.id}&sz=w${THUMB_S}`;
+/* Vangnet als de id-url niets levert. De volgorde is omgekeerd aan vroeger: de id-url is nu het
+   hoofdpad, dus pas als DIE faalt gaan we de gesigneerde link proberen en daarna een verse
+   opvragen. De cookie-variant (`drive.google.com/thumbnail?id=`) is eruit: die deed 0 van de 12
+   in de meting van 17-12 en kostte alleen maar een extra mislukte ronde. */
+const signedThumb = m => m.tb ? `${m.tb}=s${THUMB_S}` : null;
 function thumbFailed(m, el) {
   const img = el._img;
   if (m.local || (m._r || 0) >= 2) { m._broken = Date.now(); img._state = 'broken'; img.removeAttribute('src'); el.classList.add('ready', 'broken'); return; }
   m._r = (m._r || 0) + 1;
-  if (m._r === 1 && S.source === 'drive' && Auth.valid()) {
+  const signed = signedThumb(m);
+  if (m._r === 1 && signed) { Loader.start(el, signed); return; }
+  if (S.source === 'drive' && Auth.valid()) {
     img._state = 'refresh';
     thumbQueue.push(async () => {
-      let url = cookieThumb(m);
+      let url = null;
       try {
         const f = await api(`files/${m.id}`, { fields: 'thumbnailLink' });
-        if (f.thumbnailLink) { m.tb = stripThumb(f.thumbnailLink); url = thumbUrl(m); Cache.dirty(); }
+        if (f.thumbnailLink) { m.tb = stripThumb(f.thumbnailLink); url = signedThumb(m); Cache.dirty(); }
       } catch (e) { }
-      if (img._state === 'refresh') Loader.start(el, url);
+      if (img._state !== 'refresh') return;
+      if (url) Loader.start(el, url);
+      else { m._broken = Date.now(); img._state = 'broken'; img.removeAttribute('src'); el.classList.add('ready', 'broken'); }
     });
     pumpThumbs();
-  } else Loader.start(el, cookieThumb(m));
+  } else { m._broken = Date.now(); img._state = 'broken'; img.removeAttribute('src'); el.classList.add('ready', 'broken'); }
 }
 const thumbQueue = []; let thumbBusy = 0;
 async function pumpThumbs() {
@@ -898,8 +937,8 @@ const blobBytes = new Map(); // id -> bytes van die blob
    geen bewijs. */
 const preImg = new Map();   // id -> HTMLImageElement (LRU, PREFETCH_MAX)
 const bg = new Map();       // id -> AbortController voor een lopende achtergrond-download
-const fullFails = new Set();  // ids die op DEZE sport van de ladder mislukten
-let lbOpen = false, navDir = 1, preTimer = 0, fullStep = 0;
+const fullFails = new Set();  // ids waarvoor de id-url niets opleverde -> die ene via de API
+let lbOpen = false, navDir = 1, preTimer = 0;
 
 function schedulePrefetch(delay) { clearTimeout(preTimer); preTimer = setTimeout(prefetchAround, delay); }
 
@@ -911,20 +950,36 @@ function makePre(m) {
   return img;
 }
 
-/** Een sport veroordelen kost TWEE verschillende bestanden: één kapot bestand is geen ORB-blokkade.
-    Retour: true als de ladder zakte (dit beeld opnieuw proberen), false (dit beeld via de API). */
-function ladderDown(id) {
-  fullFails.add(id);
-  if (fullFails.size < 2) return false;
-  fullStep = fullStep + 1 >= FULL_LADDER.length ? -1 : fullStep + 1;
-  fullFails.clear();
-  preImg.clear();   // alles wat we warmden stond op de dode maat
-  return true;
+/* Hier zat een SESSIEBREDE ladder: na twee mislukte beelden werd een hele maat veroordeeld, en
+   na zes stond `fullStep = -1` -- vanaf dat moment ging ELK beeld via een volledige API-download
+   van het origineel (gemeten: een van de bestanden is 8,5 MB, ~1 s per foto), ook de beelden
+   waar niets mis mee was, en het herstelde nooit binnen de sessie. De aanleiding was bovendien
+   bijna altijd een VERLOPEN gesigneerde link, geen onbereikbare maat -- de ladder las een
+   verlopen link als een capaciteitsoordeel. Met de id-url bestaat die faalmodus niet meer:
+   een fout geldt alleen nog voor DAT ENE bestand. */
+
+/* De LAGE sport van de buren warmen. Dit is niet hetzelfde als het voorladen hieronder: dat haalt
+   de VOLLE maat voor twee buren, dit haalt de piepkleine gridmaat voor een ruimere ring. Die paar
+   kB zijn precies wat het zwarte beeld bij doorbladeren wegneemt: zonder deze stap moest de
+   voorvertoning van de volgende foto nog koud gerenderd worden bij Google.
+   GEMETEN 17-12 over 8 foto's achter elkaar, koud stuk bibliotheek -- mediaan tijd tot de eerste
+   pixel: 1209 ms (oude code) -> 604 ms (alleen id-url) -> 27 ms (met deze stap erbij). */
+const lowWarm = new Map();   // id -> Image; klein, en kort vastgehouden zodat de browser hem niet weggooit
+const LOW_WARM_MAX = 12;
+function warmLowRung(plan) {
+  for (const i of plan) {
+    const n = S.filtered[i];
+    if (!n || n.local || n.video || lowWarm.has(n.id)) continue;
+    const im = new Image(); im.referrerPolicy = 'no-referrer'; im.src = thumbUrl(n);
+    lowWarm.set(n.id, im);
+  }
+  for (const k of lruEvict([...lowWarm.keys()], [], LOW_WARM_MAX)) lowWarm.delete(k);
 }
 
 function prefetchAround() {
   if (!lbOpen) return;
   const cur = S.filtered[S.idx], plan = prefetchPlan(S.idx, S.filtered.length, navDir);
+  warmLowRung(prefetchPlan(S.idx, S.filtered.length, navDir, 3, 2));   // ruimere ring, verwaarloosbare bytes
   const want = [];   // items die een achtergrond-DOWNLOAD nodig hebben (de API is dan het enige pad)
   for (const i of plan) {
     const n = S.filtered[i];
@@ -932,12 +987,12 @@ function prefetchAround() {
     if (n.video) {
       // Alleen de eerstvolgende, en alleen een kleine: dit is een volledige download.
       if (i === plan[0] && !blobCache.has(n.id) && n.size > 0 && n.size <= PREFETCH_VIDEO_BYTES) want.push(n);
-    } else if (fullStep >= 0) {
+    } else if (fullFails.has(n.id)) {
+      if (!blobCache.has(n.id)) want.push(n);   // dit ene bestand kan alleen via de API
+    } else {
       const hit = preImg.get(n.id);
       if (hit && hit._url === fullUrl(n)) { preImg.delete(n.id); preImg.set(n.id, hit); }  // LRU-touch
       else makePre(n);
-    } else if (!blobCache.has(n.id)) {
-      want.push(n);   // ORB blokkeert elke lh3-maat: voorladen MOET dan via dezelfde API-download
     }
   }
   for (const k of lruEvict([...preImg.keys()], [cur && cur.id], PREFETCH_MAX + 1)) preImg.delete(k);
@@ -960,6 +1015,7 @@ function closeLightbox() {
   bg.clear();
   if (lbEl) { if (lbEl.tagName === 'VIDEO') { try { lbEl.pause(); } catch { } lbEl.removeAttribute('src'); lbEl.load(); } lbEl.remove(); lbEl = null; }
   preImg.clear();     // gedecodeerde beelden teruggeven; de HTTP-cache houdt de bytes
+  lowWarm.clear();    // idem voor de lage sport -- de bytes blijven in de browsercache staan
   Loader.schedule();  // tegels mochten niet laden zolang de lightbox open stond
   S.idx = -1; highlight(); resetZoom();
 }
@@ -1020,13 +1076,31 @@ async function showMedia() {
   } else showImage(m, t0);
 }
 
-/** De s440-thumbnail staat al in de cache (het grid laadde hem), dus dit vult het gat gratis. */
+/** Sport 1 van laag->hoog: exact de maat die het grid ophaalde, dus bij een tegel die je net zag
+    staat hij uit de browsercache en is hij er in 0 ms. Dat is wat het zwarte beeld wegneemt. */
 function addPlaceholder(m) {
-  if (!m.tb && !m.id) return;
+  if (!m.id && !m.local) return;
   const ph = new Image();
-  ph.className = 'ph'; ph.alt = ''; ph.draggable = false; ph.referrerPolicy = 'no-referrer';
+  ph.className = 'ph lo'; ph.alt = ''; ph.draggable = false; ph.referrerPolicy = 'no-referrer';
   ph.src = thumbUrl(m);
   stage.appendChild(ph);
+}
+/** Sport 2: een tussenmaat, ruim eerder binnen dan de volle. Hij hangt zichzelf alleen op als het
+    volle beeld er dan NOG niet is, en vervangt dan de grove sport 1. Zo gaat het beeld stap voor
+    stap scherper zonder ooit terug naar zwart te vallen. */
+function addMidStep(m, fullImg) {
+  const sz = midSize();
+  if (sz <= gridSize()) return;             // tussensport zou niets toevoegen
+  const mid = new Image();
+  mid.className = 'ph'; mid.alt = ''; mid.draggable = false; mid.referrerPolicy = 'no-referrer';
+  fullImg._mid = mid;                       // vasthouden: een losse Image mag de browser opruimen
+  mid.onload = () => {
+    if (S.filtered[S.idx] !== m) return;
+    if (fullImg.complete && fullImg.naturalWidth > 0) return;   // volle maat was eerder
+    for (const e of stage.querySelectorAll('img.ph.lo')) e.remove();
+    stage.appendChild(mid);
+  };
+  mid.src = cdnUrl(m, sz);
 }
 const dropPlaceholders = () => { for (const e of stage.querySelectorAll('img.ph')) e.remove(); };
 
@@ -1039,28 +1113,30 @@ const dropPlaceholders = () => { for (const e of stage.querySelectorAll('img.ph'
 function showImage(m, t0) {
   const meta = (el, src) => { if (lbEl === el) $('lb-meta').innerHTML = metaHtml(m, `${el.naturalWidth}×${el.naturalHeight}`, loadTag(performance.now() - t0, src)); };
 
-  if (fullStep >= 0 && !blobCache.has(m.id)) {
+  if (!fullFails.has(m.id) && !blobCache.has(m.id)) {
     const url = fullUrl(m);
     const hit = preImg.get(m.id);
     const img = hit && hit._url === url ? hit : makePre(m);
     preImg.delete(m.id); preImg.set(m.id, img);   // LRU-touch: het huidige beeld is het jongst
     img.draggable = false; img.alt = m.fn; img.style.transform = '';
-    const tag = 's' + FULL_LADDER[fullStep];
+    const tag = 's' + fullSize();
     const failed = () => {
       // Guard op het ITEM, niet op lbEl: een al mislukte voorgeladen buur hangt nog niet op het
       // podium (lbEl is dan null), en met `lbEl !== img` sloeg de fallback over -> leeg beeld.
       if (S.filtered[S.idx] !== m) return;
       img.remove(); if (lbEl === img) lbEl = null;
-      if (ladderDown(m.id)) showImage(m, t0);   // sport veroordeeld: zelfde beeld, kleinere maat
-      else blobImage(m, t0);                    // dit ene bestand: direct via de API
+      fullFails.add(m.id);        // ALLEEN dit bestand; geen oordeel over de maat of de sessie
+      blobImage(m, t0);
     };
     if (img.complete && img.naturalWidth > 0) {  // voorgeladen: ophangen is alles wat nodig is
       lbEl = img; stage.appendChild(img); dropPlaceholders();
       meta(img, tag); schedulePrefetch(0); return;
     }
     if (img.complete) { failed(); return; }      // een mislukte buur vuurt zijn error niet opnieuw af
-    lbEl = img; stage.appendChild(img); addPlaceholder(m);
-    img.onload = () => { if (lbEl !== img) return; dropPlaceholders(); fullFails.delete(m.id); meta(img, tag); schedulePrefetch(80); };
+    lbEl = img; stage.appendChild(img);
+    addPlaceholder(m);                           // sport 1: nu meteen beeld
+    addMidStep(m, img);                          // sport 2: scherper, lang voor de volle maat
+    img.onload = () => { if (lbEl !== img) return; dropPlaceholders(); meta(img, tag); schedulePrefetch(80); };
     img.onerror = failed;
     schedulePrefetch(900);                       // vangnet als onload wegblijft
     return;
