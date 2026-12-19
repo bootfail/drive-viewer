@@ -7,6 +7,7 @@
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
 <meta name="apple-mobile-web-app-title" content="Viewer">
+<meta name="app-version" content="2026-12-19.2">
 <meta name="referrer" content="no-referrer">
 <title>Drive Viewer</title>
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Cdefs%3E%3ClinearGradient id='g' x1='0' y1='0' x2='1' y2='1'%3E%3Cstop offset='0' stop-color='%236e8efb'/%3E%3Cstop offset='1' stop-color='%23a777e3'/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect width='64' height='64' rx='14' fill='%230b0b0f'/%3E%3Crect x='10' y='10' width='20' height='20' rx='4' fill='url(%23g)'/%3E%3Crect x='34' y='10' width='20' height='20' rx='4' fill='url(%23g)' opacity='.7'/%3E%3Crect x='10' y='34' width='20' height='20' rx='4' fill='url(%23g)' opacity='.7'/%3E%3Crect x='34' y='34' width='20' height='20' rx='4' fill='url(%23g)' opacity='.45'/%3E%3C/svg%3E">
@@ -399,6 +400,8 @@ kbd { display: inline-block; min-width: 20px; padding: 1px 6px; border-radius: 4
   <div class="row"><button id="btnFilterSheet" class="btn">🔍 Filter op naam of map</button><button id="btnFilterClearSheet" class="btn">× Wis</button></div>
   <h3>Bron</h3>
   <div class="row"><button id="btnDriveSheet" class="btn">☁ Drive</button><button id="btnSyncSheet" class="btn">↻ Sync</button><label class="btn" for="folderPickerSheet">📁 Map<input type="file" id="folderPickerSheet" webkitdirectory multiple></label></div>
+  <h3>App</h3>
+  <div class="row"><button id="btnReloadSheet" class="btn">⟳ App verversen</button><span id="verSheet" class="btn" style="pointer-events:none;background:transparent;border-color:transparent;color:var(--text3);justify-content:flex-start"></span></div>
   <h3>Toon</h3>
   <div class="row chips" id="kindChipsSheet" style="display:flex"><button data-kind="all" class="on">Alles</button><button data-kind="img">Foto's</button><button data-kind="vid">Video's</button></div>
   <h3>Stap</h3>
@@ -1612,6 +1615,17 @@ async function api(path, params = {}, attempt = 0) {
 }
 const stripThumb = l => l ? l.replace(/=s\d+(-c)?$/, '') : null;
 
+/** Draai `fn` over `items` met hooguit `n` tegelijk. Gebruikt door de sync voor het opzoeken van
+    nieuwe jobmappen: GEMETEN 19-12 kost één files.get ~400 ms, zes serieel 2415 ms en dezelfde zes
+    parallel 447 ms -- factor 5,4. Serieel in de pagina-loop was de echte reden dat een inhaalslag
+    minuten duurde: de pijplijn maakt een map per job en er staan er 12.023 in de cache. */
+async function pMap(items, n, fn) {
+  let i = 0;
+  await Promise.all(Array.from({ length: Math.min(n, items.length) }, async () => {
+    while (i < items.length) await fn(items[i++]);
+  }));
+}
+
 /* ---- IndexedDB cache: één record per Drive-map met alle items + changes-token ---- */
 const Cache = {
   db: null, saveTimer: 0,
@@ -1759,9 +1773,16 @@ const Drive = {
   async sync(why) {
     if (this.syncing || this.scanning || !this.state?.pageToken) return;
     this.syncing = true;
-    const st = this.state; let changed = 0, added = 0; const notOurs = new Set(); const before = st.ts;
+    const st = this.state; let changed = 0, added = 0, seen = 0, pages = 0;
+    const notOurs = new Set(); const before = st.ts;
+    /* Voortgang. Hiervoor stond hier één bevroren "Synchroniseren…" tot de LAATSTE pagina binnen
+       was, en werd er ook pas daarna gepubliceerd -- bij een achterstand zag je minutenlang niets
+       gebeuren terwijl er wel degelijk gewerkt werd. GEMETEN 19-12: publish() kost 75 ms op 112k
+       items en een changes-pagina komt per ~500 ms, dus per pagina publiceren kan prima. */
+    const tell = extra => { if (why === 'manual' || seen) setStatus('busy', `Synchroniseren… ${fmtNum(seen)} wijziging${seen === 1 ? '' : 'en'}${added ? ' · ' + fmtNum(added) + ' nieuw' : ''}${extra ? ' · ' + extra : ''}`); };
     try {
       if (why === 'manual') setStatus('busy', 'Synchroniseren…');
+      S.newSince = before || 0;
       let pt = st.pageToken;
       do {
         let r;
@@ -1771,6 +1792,7 @@ const Drive = {
           if (e.status === 400 || e.status === 404 || e.status === 410) { toast('Sync-token verlopen, volledige scan…'); this.syncing = false; await this.fullScan(); return; }
           throw e;
         }
+        pages++; seen += r.changes.length; tell();
         // 1) mappen eerst, zodat bestanden in nieuwe mappen herkend worden
         for (const c of r.changes) {
           const f = c.file; if (!f || f.mimeType !== FOLDER_MIME) continue;
@@ -1781,34 +1803,56 @@ const Drive = {
             if (st.folders[f.id] !== f.name) { st.folders[f.id] = f.name; this.rename(f.id); changed++; }
           }
         }
-        // 2) bestanden
+        // 2) onbekende ouders EERST, en parallel. Dit stond per bestand SERIEEL in deze loop;
+        //    bij een achterstand van 200 nieuwe jobmappen was dat 80 s puur wachten.
+        const onbekend = [];
+        for (const c of r.changes) {
+          const f = c.file;
+          if (c.removed || !f || f.trashed || f.mimeType === FOLDER_MIME) continue;
+          const p = f.parents?.[0];
+          if (p && p !== st.rootId && st.folders[p] === undefined && !notOurs.has(p) && isMediaName(f.name) && !onbekend.includes(p)) onbekend.push(p);
+        }
+        if (onbekend.length) {
+          tell(`${fmtNum(onbekend.length)} nieuwe map${onbekend.length === 1 ? '' : 'pen'} opzoeken`);
+          await pMap(onbekend, 8, async pid => {
+            // Mogelijk een nieuwe submap die vóór ons token al bestond. Eén files.get per map.
+            try { const pf = await api(`files/${pid}`, { fields: 'id,name,parents,trashed,mimeType' }); if (!pf.trashed && pf.mimeType === FOLDER_MIME && pf.parents?.includes(st.rootId) && !/^tmp$/i.test(pf.name)) st.folders[pid] = pf.name; else notOurs.add(pid); }
+            catch { notOurs.add(pid); }
+          });
+          tell();
+        }
+        // 3) bestanden
         for (const c of r.changes) {
           const f = c.file;
           if (c.removed || !f || f.trashed) { if (st.items.delete(c.fileId)) changed++; continue; }
           if (f.mimeType === FOLDER_MIME) continue;
-          const p = f.parents?.[0];
-          if (p && p !== st.rootId && st.folders[p] === undefined && !notOurs.has(p) && isMediaName(f.name)) {
-            // Onbekende ouder: mogelijk een nieuwe submap die vóór ons token al bestond. Eén files.get.
-            try { const pf = await api(`files/${p}`, { fields: 'id,name,parents,trashed,mimeType' }); if (!pf.trashed && pf.mimeType === FOLDER_MIME && pf.parents?.includes(st.rootId) && !/^tmp$/i.test(pf.name)) st.folders[p] = pf.name; else notOurs.add(p); }
-            catch { notOurs.add(p); }
-          }
           const m = this.buildItem(f);
           if (m) { if (!st.items.has(m.id)) added++; st.items.set(m.id, m); changed++; }
           else if (st.items.delete(f.id)) changed++;
         }
         if (r.newStartPageToken) st.pageToken = r.newStartPageToken;
         pt = r.nextPageToken;
+        // Per pagina publiceren: de nieuwe foto's staan meteen in de grid in plaats van pas als
+        // de hele inhaalslag klaar is, en de teller die meeloopt is het bewijs dat hij werkt.
+        if (changed) { this.publish(false); tell(); }
       } while (pt);
       st.ts = Date.now();
-      if (changed) { S.newSince = before || 0; this.publish(false); }
+      if (changed) this.publish(false);
       else { updateCounter(); Persons.driveCheck(); }
       await this.persist();
       setStatus('ok', `${fmtNum(st.items.size)} items · sync zojuist`);
-      if (why === 'manual') toast(changed ? `${added} nieuw · ${changed - added} gewijzigd/verwijderd` : 'Alles is al up-to-date', 'ok');
+      if (why === 'manual') toast(changed ? `${added} nieuw · ${changed - added} gewijzigd/verwijderd${pages > 1 ? ` · ${pages} pagina's` : ''}` : 'Alles is al up-to-date', 'ok');
       else if (added) toast(`${added} nieuwe ${added === 1 ? 'bestand' : 'bestanden'}`, 'ok');
     } catch (e) {
       console.error(e);
-      if (e.type === 'login') { setStatus('warn', `${fmtNum(st.items.size)} items · sessie verlopen`); showBanner('Sessie verlopen — log opnieuw in bij Google.', 'Inloggen', () => Drive.connect({ interactive: true })); }
+      if (e.type === 'login') {
+        setStatus('warn', `${fmtNum(st.items.size)} items · sessie verlopen`);
+        /* Komt dit elke week terug? Dan staat de OAuth-client op publicatiestatus "Testing", en
+           daar laat Google een refresh_token na 7 DAGEN verlopen. "In production" heft die limiet
+           op; het bestaande token blijft wel een 7-dagentoken, dus daarna één keer opnieuw
+           inloggen. Opnieuw inloggen is genoeg -- de cache hoeft er niet voor weg. */
+        showBanner('Sessie verlopen — opnieuw inloggen bij Google (de cache hoeft niet weg).', 'Inloggen', () => Drive.connect({ interactive: true }));
+      }
       else { setStatus('warn', `${fmtNum(st.items.size)} items · sync mislukt`, describeError(e)); if (why === 'manual') toast('Sync mislukt: ' + describeError(e), 'bad'); }
     } finally { this.syncing = false; }
   },
@@ -1854,9 +1898,40 @@ $('driveConnect').addEventListener('click', async () => {
 $('btnReconnect').addEventListener('click', () => Drive.connect({ interactive: true }));
 for (const id of ['btnSync', 'btnSyncSheet']) $(id).addEventListener('click', () => { closeSheet(); if (S.source !== 'drive') return Drive.connect({ interactive: true }); if (Drive.state?.pageToken) Drive.sync('manual'); else Drive.fullScan().catch(e => toast(describeError(e), 'bad')); });
 
+/* ---------------- Nieuwe versie beschikbaar ----------------
+   Op het beginscherm (standalone) is er GEEN adresbalk en GEEN pull-to-refresh -- die laatste
+   onderdrukt de app zelf met `overflow: hidden` op de body. Er was dus letterlijk geen manier om
+   de app te verversen, en de enige uitweg was de cache weggooien. Er draait geen service worker
+   en er staat niets in CacheStorage (gecontroleerd 19-12), dus een gewone reload volstaat; het
+   enige wat ontbrak was wéten dat er iets nieuws is. De marker staat in een meta bovenaan, dus
+   3 KB van het bestand is genoeg om te vergelijken. */
+const APP_VERSION = document.querySelector('meta[name="app-version"]')?.content || '';
+let verLast = 0;
+async function checkVersion(manual) {
+  if (!location.protocol.startsWith('http') || !APP_VERSION) return null;
+  if (!manual && Date.now() - verLast < 6e5) return null;      // hooguit eens per 10 min
+  verLast = Date.now();
+  try {
+    const r = await fetch(location.pathname + '?v=' + Date.now(), { cache: 'no-store', headers: { Range: 'bytes=0-3000' } });
+    const m = (await r.text()).match(/name="app-version" content="([^"]+)"/);
+    if (!m) return null;
+    if (m[1] !== APP_VERSION) { showBanner(`Nieuwe versie beschikbaar (${m[1]}).`, 'Herladen', () => location.reload()); return m[1]; }
+    if (manual) toast(`Je draait de nieuwste versie (${APP_VERSION})`, 'ok');
+    return APP_VERSION;
+  } catch { return null; }
+}
+$('verSheet').textContent = 'versie ' + (APP_VERSION || '?');
+$('btnReloadSheet').addEventListener('click', async () => {
+  closeSheet();
+  const v = await checkVersion(true);
+  if (v === null) location.reload();            // kon niet nakijken: dan maar gewoon herladen
+});
+document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') checkVersion(false); });
+
 /* ---------------- Boot ---------------- */
 (async function boot() {
   await Auth.handleRedirect();
+  setTimeout(() => checkVersion(false), 8000);
   if (Auth.clientId) {
     $('rcFolder').textContent = '· ' + Drive.folder; $('btnReconnect').style.display = 'inline-flex';
     // Direct starten: de cache staat er binnen ~100 ms; met een geldig token synct hij stil door,
