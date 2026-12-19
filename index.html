@@ -1062,6 +1062,53 @@ function warmMidRing(plan) {
   for (const k of lruEvict([...midImg.keys()], [S.filtered[S.idx] && S.filtered[S.idx].id], MID_WARM_MAX)) midImg.delete(k);
 }
 
+/* ---------------- Hover-voorlader ----------------
+   Bij het OPENEN van de lightbox is er nog niets voorgeladen: de eerste foto kostte ~600-900 ms
+   tot een scherp beeld, terwijl doorbladeren daarna 30 ms is. De muis verraadt welke tegel je
+   gaat openen, dus die seconde is gratis op te halen.
+
+   Twee drempels, want de twee sporten kosten niet hetzelfde. Op een 2560-scherm is de tussenmaat
+   s1024 (~5,6 MB gedecodeerd) en de volle maat s2560 (~35 MB):
+   - 90 ms stilstaan -> de tussensport. Kort genoeg om bij normaal richten al te vuren, lang
+     genoeg om niet elke tegel te warmen waar je overheen veegt (15 kolommen in een halve seconde).
+   - 350 ms stilstaan -> ook de volle maat. Wie zo lang op een tegel blijft hangen, klikt hem
+     meestal ook. Beide blijven begrensd door de LRU van `midImg` en `preImg`.
+
+   Aanraakscherm kent geen hover; daar is de tik zelf het signaal. `pointerdown` vuurt vóór
+   `click`, dus de duur van de tik is alvast winst -- en dat geldt op de muis net zo goed. */
+const HOVER_MID_MS = 90, HOVER_FULL_MS = 350;
+let hoverTimers = [], hoverIdx = -1;
+function clearHover() { for (const t of hoverTimers) clearTimeout(t); hoverTimers = []; }
+function hoverWarm(i, withFull) {
+  const m = S.filtered[i];
+  if (!m || m.local || m.video || lbOpen) return;
+  if (midSize() > gridSize()) {
+    midFor(m);
+    for (const k of lruEvict([...midImg.keys()], [], MID_WARM_MAX)) midImg.delete(k);
+  }
+  if (withFull && !fullFails.has(m.id)) {
+    const url = fullUrl(m), hit = preImg.get(m.id);
+    if (hit && hit._url === url) { preImg.delete(m.id); preImg.set(m.id, hit); }
+    else makePre(m);
+    for (const k of lruEvict([...preImg.keys()], [], PREFETCH_MAX)) preImg.delete(k);
+  }
+}
+grid.addEventListener('pointerover', e => {
+  if (lbOpen) return;
+  const t = e.target.closest('.thumb'); if (!t) return;
+  const i = +t.dataset.idx;
+  if (i === hoverIdx) return;
+  hoverIdx = i; clearHover();
+  hoverTimers.push(setTimeout(() => hoverWarm(i, false), HOVER_MID_MS));
+  hoverTimers.push(setTimeout(() => hoverWarm(i, true), HOVER_FULL_MS));
+});
+gridWrap.addEventListener('pointerleave', () => { clearHover(); hoverIdx = -1; });
+gridWrap.addEventListener('scroll', () => { clearHover(); hoverIdx = -1; }, { passive: true });
+grid.addEventListener('pointerdown', e => {
+  const t = e.target.closest('.thumb'); if (!t) return;
+  clearHover(); hoverWarm(+t.dataset.idx, true);
+}, { passive: true });
+
 function prefetchAround() {
   if (!lbOpen) return;
   const cur = S.filtered[S.idx], plan = prefetchPlan(S.idx, S.filtered.length, navDir);
