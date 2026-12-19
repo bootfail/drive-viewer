@@ -175,9 +175,14 @@ kbd { display: inline-block; min-width: 20px; padding: 1px 6px; border-radius: 4
 /* Laag->hoog. Elke sport ligt BUITEN de flow, exact onder het echte beeld, en blijft staan tot de
    volgende gedecodeerd is -- daarom valt het podium nooit terug naar zwart. Alleen de grofste
    sport (.lo, de gridmaat) krijgt wat onscherpte; de tussensport is scherp genoeg om zo te tonen. */
+/* `pointer-events: none` is GEEN detail. Een sport beslaat het HELE podium (inset: 0), en de
+   sluit-klik toetst op `e.target === stage`. Zolang er een sport lag, ving die elke klik op de
+   achtergrond en kon je de foto pas wegklikken zodra het volle beeld binnen was en de sporten
+   werden opgeruimd -- precies "hij wacht tot de HQ variant geladen is". Sporten zijn decoratie
+   en horen nooit een klik te vangen. */
 #lb-stage img.ph {
   position: absolute; inset: 0; width: 100%; height: 100%; max-width: none; max-height: none;
-  object-fit: contain; transform: none; z-index: 0;
+  object-fit: contain; transform: none; z-index: 0; pointer-events: none;
 }
 #lb-stage img.ph.lo { filter: blur(1.5px); }
 #lb-stage.zoomed img { cursor: grab; }
@@ -555,7 +560,11 @@ function makeThumb(m, i) {
 function syncVisible() {
   if (!vCols) return;
   const g = S.gap, top = gridWrap.scrollTop, h = gridWrap.clientHeight;
-  const over = 2;
+  /* Rijen die buiten beeld alvast bestaan (en dus al laden). GEMETEN 19-12 door een rij per
+     180 ms door te scrollen en te tellen welk deel van de ZICHTBARE tegels al beeld had:
+     overscan 2 gaf 92% gemiddeld / 73% op het slechtste moment, overscan 4 gaf 100% / 98%.
+     Bij 6 is het 100% / 100%, maar dat kost 45 extra DOM-knopen voor die laatste 2%. */
+  const over = 4;
   const r0 = Math.max(0, Math.floor(top / (vRowH + g)) - over);
   const r1 = Math.min(vRows - 1, Math.ceil((top + h) / (vRowH + g)) + over);
   const i0 = r0 * vCols, i1 = Math.min(S.filtered.length - 1, (r1 + 1) * vCols - 1);
@@ -582,10 +591,17 @@ grid.addEventListener('click', e => { const t = e.target.closest('.thumb'); if (
    - een uitbarsting van fouten = throttling: pauzeren en opnieuw, zonder de tegel af te schrijven;
    - ⚠ is tijdelijk: na BROKEN_RETRY_MS wordt het bij terugscrollen opnieuw geprobeerd. */
 /* Gelijktijdige thumbnail-requests. Stond op 12 toen een tegel diep in de bibliotheek nog drie
-   heenweggetjes kostte (dode gesigneerde link -> API-refresh -> opnieuw); met de id-url is het er
-   één, dus er is ruimte voor meer. Boven deze waarde begint lh3 te weigeren, en dan slaat de
-   backoff hieronder aan -- die faalmodus is duurder dan de winst. */
-const LOAD_MAX = 20;
+   heenweggetjes kostte (dode gesigneerde link -> API-refresh -> opnieuw); met de id-url is het
+   er één, dus er is ruimte voor meer.
+   GEMETEN 19-12, een schermvol van 195 tegels op een koude plek, lh3 over HTTP/2, nul fouten op
+   elk niveau:
+     20 -> 5299 ms, latency p50 516 ms
+     40 -> 2649 ms, latency p50 523 ms   <- de knik: twee keer zo snel, GRATIS
+     64 -> 2481 ms, latency p50 649 ms
+     96 -> 1830 ms, latency p50 700 ms
+   Boven 40 wordt het totaal nog wat sneller, maar de latency PER aanvraag loopt op, en dat zijn
+   juist de eerste tegels die je ziet. Daarom 40 en niet hoger. */
+const LOAD_MAX = 40;
 const SCROLL_IDLE_MS = 90;      // zo lang stil = "gestopt met scrollen"
 const BROKEN_RETRY_MS = 30000;
 const Loader = {
@@ -1019,10 +1035,38 @@ function warmLowRung(plan) {
   for (const k of lruEvict([...lowWarm.keys()], [], LOW_WARM_MAX)) lowWarm.delete(k);
 }
 
+/* De TUSSENSPORT van een ruimere ring warmen, en het element vasthouden.
+   Vasthouden moet: GEMETEN 19-12 warmt `fetch(url, {mode:'no-cors'})` de beeldcache NIET -- een
+   <img> op diezelfde url deed er daarna 756 ms over tegen 791 ms koud, dus de fetch koopt niets.
+   Alleen een echte <img> die in leven blijft, levert een tweede keer gratis op.
+   De ring is ruimer dan die van de volle maat omdat een tussensport een fractie kost: op dit
+   scherm is de volle maat s2560 (~35 MB gedecodeerd) en de tussensport s1024 (~5,6 MB). */
+const midImg = new Map();    // id -> Image op de tussenmaat (LRU)
+const MID_WARM_MAX = 6;
+function midFor(m) {
+  const url = cdnUrl(m, midSize());
+  const hit = midImg.get(m.id);
+  if (hit && hit._url === url) { midImg.delete(m.id); midImg.set(m.id, hit); return hit; }
+  const im = new Image(); im.referrerPolicy = 'no-referrer'; im.alt = ''; im.draggable = false;
+  im._url = url; im.src = url;
+  midImg.set(m.id, im);
+  return im;
+}
+function warmMidRing(plan) {
+  if (midSize() <= gridSize()) return;
+  for (const i of plan) {
+    const n = S.filtered[i];
+    if (!n || n.local || n.video) continue;
+    midFor(n);
+  }
+  for (const k of lruEvict([...midImg.keys()], [S.filtered[S.idx] && S.filtered[S.idx].id], MID_WARM_MAX)) midImg.delete(k);
+}
+
 function prefetchAround() {
   if (!lbOpen) return;
   const cur = S.filtered[S.idx], plan = prefetchPlan(S.idx, S.filtered.length, navDir);
-  warmLowRung(prefetchPlan(S.idx, S.filtered.length, navDir, 3, 2));   // ruimere ring, verwaarloosbare bytes
+  warmLowRung(prefetchPlan(S.idx, S.filtered.length, navDir, 6, 3));   // ruimste ring, verwaarloosbare bytes
+  warmMidRing(prefetchPlan(S.idx, S.filtered.length, navDir, 4, 2));   // middenring: scherp genoeg om te tonen
   const want = [];   // items die een achtergrond-DOWNLOAD nodig hebben (de API is dan het enige pad)
   for (const i of plan) {
     const n = S.filtered[i];
@@ -1058,7 +1102,7 @@ function closeLightbox() {
   bg.clear();
   if (lbEl) { if (lbEl.tagName === 'VIDEO') { try { lbEl.pause(); } catch { } lbEl.removeAttribute('src'); lbEl.load(); } lbEl.remove(); lbEl = null; }
   preImg.clear();     // gedecodeerde beelden teruggeven; de HTTP-cache houdt de bytes
-  lowWarm.clear();    // idem voor de lage sport -- de bytes blijven in de browsercache staan
+  lowWarm.clear(); midImg.clear();   // idem voor de lage en de tussensport; de bytes blijven in de browsercache
   Loader.schedule();  // tegels mochten niet laden zolang de lightbox open stond
   S.idx = -1; highlight(); resetZoom();
 }
@@ -1132,18 +1176,18 @@ function addPlaceholder(m) {
     volle beeld er dan NOG niet is, en vervangt dan de grove sport 1. Zo gaat het beeld stap voor
     stap scherper zonder ooit terug naar zwart te vallen. */
 function addMidStep(m, fullImg) {
-  const sz = midSize();
-  if (sz <= gridSize()) return;             // tussensport zou niets toevoegen
-  const mid = new Image();
-  mid.className = 'ph'; mid.alt = ''; mid.draggable = false; mid.referrerPolicy = 'no-referrer';
+  if (midSize() <= gridSize()) return;      // tussensport zou niets toevoegen
+  const mid = midFor(m);                    // vaak al warm uit de middenring hierboven
+  mid.className = 'ph';
   fullImg._mid = mid;                       // vasthouden: een losse Image mag de browser opruimen
-  mid.onload = () => {
-    if (S.filtered[S.idx] !== m) return;
+  const hang = () => {
+    if (S.filtered[S.idx] !== m || mid.parentNode) return;
     if (fullImg.complete && fullImg.naturalWidth > 0) return;   // volle maat was eerder
     for (const e of stage.querySelectorAll('img.ph.lo')) e.remove();
     stage.appendChild(mid);
   };
-  mid.src = cdnUrl(m, sz);
+  if (mid.complete && mid.naturalWidth > 0) hang();             // voorgeladen: meteen scherp
+  else mid.onload = hang;
 }
 const dropPlaceholders = () => { for (const e of stage.querySelectorAll('img.ph')) e.remove(); };
 
